@@ -1,6 +1,7 @@
 from flask import Flask, request, jsonify
-import requests
+import json
 import os
+import requests
 
 app = Flask(__name__)
 
@@ -65,22 +66,88 @@ def place_trade(side, symbol, quantity):
     return order_res.json()
 
 # === Webhook Route ===
+def parse_text_payload(text):
+    payload = {"intent": None, "side": None, "symbol": None, "quantity": None}
+    if not text:
+        return payload
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        upper_line = line.upper()
+        if upper_line in {"ENTRY", "EXIT"}:
+            payload["intent"] = upper_line
+            continue
+        if line.lower().startswith("side:"):
+            payload["side"] = line.split(":", 1)[1].strip().upper()
+            continue
+        if line.lower().startswith("symbol:"):
+            payload["symbol"] = line.split(":", 1)[1].strip()
+            continue
+        if line.lower().startswith(("quantity:", "qty:")):
+            qty_value = line.split(":", 1)[1].strip()
+            try:
+                payload["quantity"] = int(float(qty_value))
+            except ValueError:
+                pass
+    return payload
+
+
+def normalize_action(action, intent=None, side=None):
+    if action:
+        normalized = str(action).strip().upper()
+        if normalized in {"BUY", "SELL"}:
+            return normalized
+        if normalized in {"LONG", "SHORT"}:
+            return "BUY" if normalized == "LONG" else "SELL"
+        if normalized in {"EXIT", "CLOSE"} and side in {"LONG", "SHORT"}:
+            return "SELL" if side == "LONG" else "BUY"
+    if intent == "EXIT" and side in {"LONG", "SHORT"}:
+        return "SELL" if side == "LONG" else "BUY"
+    if intent == "ENTRY" and side in {"LONG", "SHORT"}:
+        return "BUY" if side == "LONG" else "SELL"
+    return None
+
+
+def parse_request_payload():
+    data = request.get_json(silent=True)
+    if isinstance(data, dict):
+        return data
+
+    body_text = request.get_data(as_text=True).strip()
+    if not body_text:
+        return {}
+
+    try:
+        parsed = json.loads(body_text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    return parse_text_payload(body_text)
+
+
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    data = request.json
+    data = parse_request_payload()
 
     action = data.get("action")
+    intent = data.get("intent")
+    side = data.get("side")
     symbol = data.get("symbol")
     quantity = data.get("quantity", 1)
 
-    if action and symbol:
+    normalized_action = normalize_action(action, intent=intent, side=side)
+
+    if normalized_action and symbol:
         try:
-            result = place_trade(action.upper(), symbol, quantity)
+            result = place_trade(normalized_action, symbol, quantity)
             return jsonify({"status": "success", "order": result})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)}), 500
     else:
-        return jsonify({"status": "error", "message": "Missing 'action' or 'symbol'"}), 400
+        return jsonify({"status": "error", "message": "Missing or unrecognized 'action'/'symbol'"}), 400
 
 # === Run App ===
 app.run(host='0.0.0.0', port=8080)
